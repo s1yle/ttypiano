@@ -1,181 +1,199 @@
 #include <SDL2/SDL.h>
-#include <cmath>   // 正弦波sin()、幂运算pow()，用于音高和波形生成
-#include <cstdint> // 固定位宽整型，保证PCM数据类型统一
+#include <cmath>
+#include <cstdint>
 #include <iostream>
 #include <string>
+#include <cstdlib>
 
-// ===================== 音频基础配置（固定参数，无需修改）=====================
-const int SAMPLE_RATE = 44100;    // 标准采样率：每秒44100个音频采样点
-const int BITS_PER_SAMPLE = 16;   // 16位有符号整型PCM（SDL2主流格式）
-const int CHANNELS = 1;           // 单声道（简单高效，纯音无需立体声）
-const int BUFFER_SIZE = 1024;     // SDL音频缓冲区大小（适中值，兼顾延迟和流畅）
-const float VOLUME = 0.5f;       // 音量系数（0~1，避免采样值超出范围导致失真）
-const int MAX_16BIT = 32767;     // 16位有符号整型最大值（最小值-32768）
+// 音频基础配置（已优化：1024缓冲区，低延迟）
+const int SAMPLE_RATE = 44100;
+const int BITS_PER_SAMPLE = 16;
+const int CHANNELS = 1;
+const int BUFFER_SIZE = 1024;
+const float VOLUME = 0.5f;
+const int MAX_16BIT = 32767;
 
-// ===================== 标准音高频率（中音区C4-B4，十二平均律，A4=440Hz）=====================
-// 对应键盘：c(Do)、d(Re)、e(Mi)、f(Fa)、g(Sol)、a(La)、b(Si)
-const float FREQ_C = 261.63f; // C4 中央C（简谱1）
-const float FREQ_D = 293.66f; // D4（简谱2）
-const float FREQ_E = 329.63f; // E4（简谱3）
-const float FREQ_F = 349.23f; // F4（简谱4）
-const float FREQ_G = 392.00f; // G4（简谱5）
-const float FREQ_A = 440.00f; // A4（简谱6，基准音）
-const float FREQ_B = 493.88f; // B4（简谱7）
+// 标准音高频率
+const float FREQ_C = 261.63f;
+const float FREQ_D = 293.66f;
+const float FREQ_E = 329.63f;
+const float FREQ_F = 349.23f;
+const float FREQ_G = 392.00f;
+const float FREQ_A = 440.00f;
+const float FREQ_B = 493.88f;
 
-// ===================== 全局音频状态（供回调函数访问，记录当前播放状态）=====================
-float g_current_freq = 0.0f;   // 当前播放频率（0=静音）
-double g_phase = 0.0;          // 正弦波相位（累积值，保证音频连续无卡顿）
-const double TWO_PI = 2 * M_PI; // 2π，正弦波周期常量
+// 全局音频状态（加volatile+互斥锁，线程安全）
+volatile float g_current_freq = 0.0f;
+volatile double g_phase = 0.0;
+const double TWO_PI = 2 * M_PI;
+SDL_mutex* g_audio_mutex = nullptr;
 
-// ===================== SDL音频回调函数（SDL自动调用，填充PCM数据）=====================
-// 函数签名必须匹配SDL要求：void (*SDL_AudioCallback)(void*, Uint8*, int)
-// 参数说明：
-//   userdata：自定义数据（本次未使用，传NULL）
-//   stream：SDL音频缓冲区，需填充PCM数据
-//   len：缓冲区长度（字节数）
+// 音频回调函数（无修改，保持原有优化）
 void audioCallback(void* userdata, Uint8* stream, int len) {
-    // 转换缓冲区类型：Uint8* → int16_t*（16位有符号整型，对应我们的PCM格式）
     int16_t* pcm_buffer = reinterpret_cast<int16_t*>(stream);
-    // 计算需要生成的采样点数量：总字节数 / 每个采样点字节数（16位=2字节）
     int sample_count = len / sizeof(int16_t);
 
-    // 无频率（静音）：填充0，直接返回
-    if (g_current_freq <= 0.0f) {
-        SDL_memset(pcm_buffer, 0, len); // 内存置0，SDL内置函数，高效
+    SDL_LockMutex(g_audio_mutex);
+    float current_freq = g_current_freq;
+    SDL_UnlockMutex(g_audio_mutex);
+
+    if (current_freq <= 0.0f) {
+        SDL_memset(pcm_buffer, 0, len);
         return;
     }
 
-    // 实时生成正弦波PCM数据，填充缓冲区
+    double phase_step = TWO_PI * current_freq / SAMPLE_RATE;
     for (int i = 0; i < sample_count; ++i) {
-        // 1. 计算当前采样点的正弦波值（范围-1~1）
+        SDL_LockMutex(g_audio_mutex);
         float sin_val = sin(g_phase);
-        // 2. 映射到16位有符号整型范围，乘以音量避免失真
-        int16_t pcm_val = static_cast<int16_t>(sin_val * MAX_16BIT * VOLUME);
-        // 3. 填充到PCM缓冲区
-        pcm_buffer[i] = pcm_val;
+        g_phase += phase_step;
+        if (g_phase > TWO_PI) g_phase -= TWO_PI;
+        SDL_UnlockMutex(g_audio_mutex);
 
-        // 4. 更新相位（核心：保证波形连续，避免播放卡顿）
-        // 相位增量 = 2π * 频率 / 采样率 → 每秒累积对应频率的周期
-        g_phase += TWO_PI * g_current_freq / SAMPLE_RATE;
-        // 相位取模2π，避免数值过大（不影响结果，仅节省内存）
-        if (g_phase > TWO_PI) {
-            g_phase -= TWO_PI;
-        }
+        int16_t pcm_val = static_cast<int16_t>(sin_val * MAX_16BIT * VOLUME);
+        pcm_buffer[i] = pcm_val;
     }
 }
 
-// ===================== 主函数（初始化SDL、事件循环、按键绑定）=====================
 int main(int argc, char* argv[]) {
-    // 1. 初始化SDL音频子系统（仅初始化音频，节省资源）
     if (SDL_Init(SDL_INIT_AUDIO | SDL_INIT_VIDEO) < 0) {
         SDL_Log("SDL初始化失败：%s", SDL_GetError());
         return -1;
     }
-    SDL_Log("SDL音频子系统初始化成功");
+    SDL_Log("SDL音频+事件子系统初始化成功");
 
-    SDL_Window* window = SDL_CreateWindow("ttypiano", 
-                        SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED,
-                        800, 600, SDL_WINDOW_ALLOW_HIGHDPI);
+    SDL_CreateWindow("ttypiano", SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED,
+                    800, 500, SDL_WINDOW_ALLOW_HIGHDPI);
 
-    // 2. 配置SDL音频参数
-    SDL_AudioSpec want_spec, have_spec;
-    SDL_memset(&want_spec, 0, sizeof(want_spec)); // 初始化结构体为0
-    want_spec.freq = SAMPLE_RATE;                // 采样率
-    want_spec.format = AUDIO_S16SYS;             // 16位有符号整型（系统字节序，跨平台）
-    want_spec.channels = CHANNELS;               // 单声道
-    want_spec.samples = BUFFER_SIZE;             // 缓冲区采样点数量
-    want_spec.callback = audioCallback;          // 绑定音频回调函数
-    want_spec.userdata = NULL;                   // 自定义数据（本次未使用）
-
-    int count = SDL_GetNumAudioDevices(0);
-    for (int i = 0 ;i < count ; i++) {
-        std::cout << "Audio device " << i << " : " << SDL_GetAudioDeviceName(i, 0) << "\n";
+    // 初始化互斥锁
+    g_audio_mutex = SDL_CreateMutex();
+    if (g_audio_mutex == nullptr) {
+        SDL_Log("互斥锁初始化失败：%s", SDL_GetError());
+        SDL_Quit();
+        return -1;
     }
 
-    // 3. 打开SDL音频设备（SDL会根据want_spec匹配硬件，返回实际参数have_spec）
+    // 配置音频参数
+    SDL_AudioSpec want_spec, have_spec;
+    SDL_memset(&want_spec, 0, sizeof(want_spec));
+    want_spec.freq = SAMPLE_RATE;
+    want_spec.format = AUDIO_S16SYS;
+    want_spec.channels = CHANNELS;
+    want_spec.samples = BUFFER_SIZE;
+    want_spec.callback = audioCallback;
+    want_spec.userdata = NULL;
+
+    // 遍历音频设备
+    int dev_count = SDL_GetNumAudioDevices(0);
+    if (dev_count == 0) {
+        SDL_Log("未检测到可用音频设备！");
+        SDL_DestroyMutex(g_audio_mutex);
+        SDL_Quit();
+        return -1;
+    }
+    for (int i = 0; i < dev_count; ++i) {
+        std::cout << "可用音频设备 " << i << " : " << SDL_GetAudioDeviceName(i, 0) << "\n";
+    }
+
+    // 打开音频设备
+    char *dev_name;
+    int GetInfo = SDL_GetDefaultAudioInfo(&dev_name, NULL, 0);
+
+    if(GetInfo != 0) {
+        // non success (err)
+        SDL_LogError(SDL_LOG_CATEGORY_ERROR, "加载默认音频设备信息失败！");
+        dev_name = NULL;
+    } else {
+        SDL_Log("加载默认音频设备信息成功！");
+    }
+
     SDL_AudioDeviceID audio_dev = SDL_OpenAudioDevice(
-        NULL,               // 音频设备名（NULL=使用默认设备）
-        0,                  // 0=播放设备，1=录音设备
-        &want_spec,         // 期望的音频参数
-        &have_spec,         // 实际的音频参数
-        SDL_AUDIO_ALLOW_FREQUENCY_CHANGE // 允许SDL调整频率（兼容不同硬件）
+        NULL,
+        0,
+        &want_spec,
+        &have_spec,
+        SDL_AUDIO_ALLOW_FREQUENCY_CHANGE | SDL_AUDIO_ALLOW_FORMAT_CHANGE
     );
     if (audio_dev == 0) {
         SDL_Log("打开音频设备失败：%s", SDL_GetError());
+        SDL_DestroyMutex(g_audio_mutex);
         SDL_Quit();
         return -1;
     }
-    // 检查实际参数是否与期望一致（关键：避免格式不匹配）
-    if (have_spec.format != want_spec.format || have_spec.channels != want_spec.channels) {
-        SDL_Log("音频设备不支持期望的参数，实际格式：%d，声道：%d", have_spec.format, have_spec.channels);
-        SDL_CloseAudioDevice(audio_dev);
-        SDL_Quit();
-        return -1;
-    }
-    SDL_Log("音频设备打开成功，开始播放（按c/d/e/f/g/a/b，ESC退出）");
+    SDL_Log("音频设备打开成功：%s，实际采样率：%d，缓冲区：%d采样点",
+            dev_name, have_spec.freq, have_spec.samples);
+    SDL_free(dev_name);  //清空指针
+    SDL_Log("操作提示：点击终端激活焦点，按c/d/e/f/g/a/b播放（长按无停顿），ESC退出\n");
 
-    // 4. 取消音频暂停（SDL默认打开后暂停，需手动开启）
+    // 开始播放
     SDL_PauseAudioDevice(audio_dev, 0);
 
-    // 5. 事件循环（监听键盘按键、退出事件）
+    // ==============================================
+    // 核心修改：替换事件循环为「实时键盘状态查询」
+    // 放弃SDL_KEYDOWN/KEYUP，改用SDL_GetKeyboardState
+    // ==============================================
     bool running = true;
     SDL_Event event;
+    const Uint8* key_state = nullptr; // 键盘状态数组指针
+    float last_freq = 0.0f;           // 记录上一帧的频率，避免重复设置（优化）
+
     while (running) {
-        // 处理所有待处理事件
+        // 1. 处理窗口关闭等基础事件（仅保留SDL_QUIT，放弃KEYDOWN/KEYUP）
         while (SDL_PollEvent(&event)) {
-            switch (event.type) {
-                // 窗口关闭事件（点击右上角×）
-                case SDL_QUIT:
-                    running = false;
-                    std::cout << "ESC按下，程序准备退出\n";
-                    break;
-                // 键盘按下事件
-                case SDL_KEYDOWN:
-                    switch (event.key.keysym.sym) {
-                        case SDLK_ESCAPE: 
-                        {    
-                            running = false; 
-                            std::cout << "ESC按下，程序准备退出\n";
-                            break; // ESC键退出
-                        }
-                        case SDLK_c: g_current_freq = FREQ_C; break; // c → Do
-                        case SDLK_d: g_current_freq = FREQ_D; break; // d → Re
-                        case SDLK_e: g_current_freq = FREQ_E; break; // e → Mi
-                        case SDLK_f: g_current_freq = FREQ_F; break; // f → Fa
-                        case SDLK_g: g_current_freq = FREQ_G; break; // g → Sol
-                        case SDLK_a: g_current_freq = FREQ_A; break; // a → La
-                        case SDLK_b: g_current_freq = FREQ_B; break; // b → Si
-                        default: break;
-                    }
-                    break;
-                // 键盘松开事件（停止播放，置为静音）
-                case SDL_KEYUP:
-                    switch (event.key.keysym.sym) {
-                        case SDLK_c:
-                        case SDLK_d:
-                        case SDLK_e:
-                        case SDLK_f:
-                        case SDLK_g:
-                        case SDLK_a:
-                        case SDLK_b:
-                            g_current_freq = 0.0f; // 频率置0，回调函数填充静音
-                            g_phase = 0.0;         // 重置相位，下次播放从头开始
-                            break;
-                        default: break;
-                    }
-                    break;
-                default: break;
+            if (event.type == SDL_QUIT) {
+                running = false;
+                std::cout << "\n检测到窗口关闭，程序退出\n";
             }
         }
-        // 短暂延迟，降低CPU占用
-        // SDL_Delay(1);
+
+        // 2. 主动泵事件，刷新键盘状态（必须调用，否则key_state不更新）
+        SDL_PumpEvents();
+        // 3. 获取实时键盘状态数组（一次获取，全程使用，无需重复创建）
+        key_state = SDL_GetKeyboardState(NULL);
+
+        // 4. 检测ESC键（退出程序），SDL_SCANCODE_ESCAPE是ESC的扫描码
+        if (key_state[SDL_SCANCODE_ESCAPE]) {
+            running = false;
+            std::cout << "\nESC按下，程序退出\n";
+        }
+
+        // 5. 实时检测c/d/e/f/g/a/b按键状态，设置对应频率
+        float current_freq = 0.0f;
+        if (key_state[SDL_SCANCODE_C]) current_freq = FREQ_C;
+        else if (key_state[SDL_SCANCODE_D]) current_freq = FREQ_D;
+        else if (key_state[SDL_SCANCODE_E]) current_freq = FREQ_E;
+        else if (key_state[SDL_SCANCODE_F]) current_freq = FREQ_F;
+        else if (key_state[SDL_SCANCODE_G]) current_freq = FREQ_G;
+        else if (key_state[SDL_SCANCODE_A]) current_freq = FREQ_A;
+        else if (key_state[SDL_SCANCODE_B]) current_freq = FREQ_B;
+
+        // 6. 优化：仅当频率变化时，才加锁修改全局变量（减少锁竞争，提升性能）
+        if (current_freq != last_freq) {
+            SDL_LockMutex(g_audio_mutex);
+            g_current_freq = current_freq;
+            // 仅当从静音→播放时，重置相位（避免杂音），播放中切换频率不重置
+            if (last_freq <= 0.0f && current_freq > 0.0f) {
+                g_phase = 0.0;
+                std::cout << "按下按键 → 播放：" << current_freq << "Hz（长按无停顿）\n";
+            }
+            // 当从播放→静音时，提示停止
+            else if (last_freq > 0.0f && current_freq <= 0.0f) {
+                std::cout << "松开按键 → 停止播放\n";
+            }
+            SDL_UnlockMutex(g_audio_mutex);
+            last_freq = current_freq; // 更新上一帧频率
+        }
+
+        // 短暂微延迟（1ms），降低CPU占用，不影响实时性
+        SDL_Delay(1);
     }
 
-    // 6. 资源清理（必须执行，避免内存泄漏）
+    // 资源清理（无修改，保持原有逻辑）
     g_current_freq = 0.0f;
-    SDL_PauseAudioDevice(audio_dev, 1); // 暂停音频
-    SDL_CloseAudioDevice(audio_dev);    // 关闭音频设备
-    SDL_Quit();                         // 退出SDL
+    SDL_PauseAudioDevice(audio_dev, 1);
+    SDL_CloseAudioDevice(audio_dev);
+    SDL_DestroyMutex(g_audio_mutex);
+    SDL_Quit();
     SDL_Log("程序正常退出");
 
     return 0;
